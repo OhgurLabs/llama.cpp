@@ -137,6 +137,13 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph);
+
+        // (optional) independent transfer stream. Backends that implement
+        // this must make wait_tensor_async_concurrent order the main compute
+        // stream after all preceding concurrent tensor uploads.
+        void (*set_tensor_async_concurrent) (ggml_backend_t backend, struct ggml_tensor * tensor,
+                                             const void * data, size_t offset, size_t size);
+        void (*wait_tensor_async_concurrent)(ggml_backend_t backend);
     };
 
     struct ggml_backend {

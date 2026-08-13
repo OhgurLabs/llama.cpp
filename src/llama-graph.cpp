@@ -17,6 +17,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <sstream>
@@ -2075,6 +2076,74 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
+
+    // Experimental DeepSeek-V4 expert-parallel graph. Each branch consumes
+    // the same routed IDs, but the scheduler remaps experts resident on the
+    // other device to a zero-filled dummy slot. The two partial expert sums
+    // are combined before the shared expert/residual path. Keeping this
+    // opt-in makes the ordinary graph and every other architecture unchanged.
+    const char * dual_expert_env = std::getenv("DSV4_DUAL_EXPERT_SHARD");
+    const bool dual_expert_shard = dual_expert_env != nullptr && dual_expert_env[0] != '\0' &&
+            std::strcmp(dual_expert_env, "0") != 0;
+    if (dual_expert_shard) {
+        GGML_ASSERT(!weight_before_ffn && type_op == LLM_FFN_SILU && gate_up_exps == nullptr && gate_exps != nullptr);
+        GGML_ASSERT(up_exps_b == nullptr && gate_exps_b == nullptr && down_exps_b == nullptr);
+        GGML_ASSERT(up_exps_s == nullptr && gate_exps_s == nullptr && down_exps_s == nullptr);
+        auto build_expert_shard = [&](int shard) -> ggml_tensor * {
+            const char * suffix = shard == 0 ? "_shard0" : "_shard1";
+            auto shard_cb = [&](ggml_tensor * tensor, const char * base) {
+                std::string name(base);
+                name += suffix;
+                cb(tensor, name.c_str(), il);
+            };
+
+            ggml_tensor * shard_cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+            ggml_tensor * shard_up = build_lora_mm_id(up_exps, shard_cur, selected_experts, nullptr);
+            shard_cb(shard_up, "ffn_moe_up");
+
+            ggml_tensor * shard_gate = build_lora_mm_id(gate_exps, shard_cur, selected_experts, nullptr);
+            shard_cb(shard_gate, "ffn_moe_gate");
+
+            const float limit = il >= 0 ? hparams.swiglu_clamp_exp[il] : 0.0f;
+            constexpr float eps = 1e-6f;
+            if (limit > eps) {
+                shard_up = ggml_clamp(ctx0, shard_up, -limit, limit);
+                shard_cb(shard_up, "ffn_moe_up_clamped");
+                shard_gate = ggml_clamp(ctx0, shard_gate, -INFINITY, limit);
+                shard_cb(shard_gate, "ffn_moe_gate_clamped");
+            }
+            shard_cur = ggml_swiglu_split(ctx0, shard_gate, shard_up);
+            shard_cb(shard_cur, limit > eps ? "ffn_moe_swiglu_limited" : "ffn_moe_swiglu");
+
+            ggml_tensor * shard_experts = build_lora_mm_id(down_exps, shard_cur, selected_experts, nullptr);
+            shard_cb(shard_experts, "ffn_moe_down");
+            shard_experts = ggml_mul(ctx0, shard_experts, weights);
+            shard_cb(shard_experts, "ffn_moe_weighted");
+            ggml_build_forward_expand(gf, shard_experts);
+
+            ggml_tensor * shard_out = nullptr;
+            for (uint32_t i = 0; i < hparams.n_expert_used; ++i) {
+                ggml_tensor * expert = ggml_view_2d(
+                        ctx0, shard_experts, n_embd, n_tokens, shard_experts->nb[2], i * shard_experts->nb[1]);
+                ggml_build_forward_expand(gf, expert);
+                if (shard_out == nullptr) {
+                    shard_out = expert;
+                } else {
+                    shard_out = ggml_add(ctx0, shard_out, expert);
+                    ggml_build_forward_expand(gf, shard_out);
+                }
+            }
+            GGML_ASSERT(shard_out != nullptr);
+            shard_cb(shard_out, "ffn_moe_out");
+            return shard_out;
+        };
+
+        ggml_tensor * shard0 = build_expert_shard(0);
+        ggml_tensor * shard1 = build_expert_shard(1);
+        ggml_tensor * moe_out = ggml_add(ctx0, shard0, shard1);
+        cb(moe_out, "ffn_moe_out", il);
+        return moe_out;
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 

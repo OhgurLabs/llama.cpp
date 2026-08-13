@@ -4,6 +4,8 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
@@ -407,8 +409,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         return 1;
     }
     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
-        // RDNA3 (W7900): stricter whitelist than RDNA4.
-        // Q2_K / Q5_K / IQ4_XS regress in full quant sweeps.
+        // RDNA3 (W7900 / 7900 XTX tuned for 27B / MoE decode)
         if (ncols_dst == 1) {
             switch (type) {
                 case GGML_TYPE_Q4_0:
@@ -417,7 +418,12 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q5_1:
                 case GGML_TYPE_Q8_0:
                     return 8;
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K:
+                case GGML_TYPE_Q2_K:
+                case GGML_TYPE_Q3_K:
+                case GGML_TYPE_IQ2_XXS:
                     return 2;
                 case GGML_TYPE_IQ4_NL:
                     return 8;
@@ -458,6 +464,9 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    if (table_id == MMVQ_PARAMETERS_RDNA3_0 && ncols_dst == 1 && small_k) {
+        return nwarps;
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING) {
         switch (ncols_dst) {
             case 1:
@@ -509,37 +518,71 @@ static __global__ void mul_mat_vec_q(
     const uint32_t channel_dst = blockIdx.y;
 
     uint32_t channel_x;
+    uint32_t channel_gate;
     uint32_t channel_y;
     uint32_t sample_dst;
 
     ggml_cuda_pdl_sync();
     channel_x  = ncols_dst == 1 && ids ? ids[channel_dst]                     : fastdiv(channel_dst, channel_ratio);
+    channel_gate = ncols_dst == 1 && fusion.gate_ids ? ((const int32_t *) fusion.gate_ids)[channel_dst] : channel_x;
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
 
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
 
+    // In the dual-device expert graph, IDs owned by the other GPU are mapped
+    // to the final zero-filled cache slot. Encode the source channel count in
+    // channel_ratio.x for ID-based launches and retire those uniform blocks
+    // before any weight reads or reductions. This preserves the dummy-slot
+    // correctness contract while avoiding duplicate expert computation.
+    if (ids != nullptr && channel_x + 1 == channel_ratio.x) {
+        float * dummy_dst = dst + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
+        if (tid < rows_per_cuda_block &&
+                (rows_per_cuda_block == 1 || uint32_t(row0 + tid) < stride_col_dst)) {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                dummy_dst[j*stride_col_dst + tid] = 0.0f;
+            }
+        }
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
     bool use_gate = false;
+    bool use_gate_activation = false;
     bool use_bias = false;
     bool use_gate_bias = false;
     bool use_scale = false;
     bool use_gate_scale = false;
     [[maybe_unused]] const void * vgate = nullptr;
+    const float * gate_activation = nullptr;
     const float * x_bias = nullptr;
     const float * gate_bias = nullptr;
     const float * x_scale = nullptr;
     const float * gate_scale = nullptr;
     ggml_glu_op active_glu;
+    float active_x_clamp_min = 0.0f;
+    float active_x_clamp_max = 0.0f;
+    float active_gate_clamp_max = 0.0f;
+    bool active_x_clamp = false;
+    bool active_gate_clamp = false;
 
     if constexpr (has_fusion) {
         use_gate      = fusion.gate      != nullptr;
+        use_gate_activation = fusion.gate_activation != nullptr;
         use_bias      = fusion.x_bias    != nullptr;
         use_gate_bias = fusion.gate_bias != nullptr && use_gate;
         vgate         = fusion.gate;
+        gate_activation = (const float *) fusion.gate_activation;
         x_bias        = (const float *) fusion.x_bias;
         gate_bias     = (const float *) fusion.gate_bias;
         active_glu    = fusion.glu_op;
+        active_x_clamp_min = fusion.x_clamp_min;
+        active_x_clamp_max = fusion.x_clamp_max;
+        active_gate_clamp_max = fusion.gate_clamp_max;
+        active_x_clamp = fusion.x_clamp != 0;
+        active_gate_clamp = fusion.gate_clamp != 0;
         if constexpr (type == GGML_TYPE_NVFP4) {
             use_scale      = fusion.x_scale    != nullptr;
             use_gate_scale = fusion.gate_scale != nullptr && use_gate;
@@ -590,6 +633,7 @@ static __global__ void mul_mat_vec_q(
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+    const int kbx_gate_offset = sample_x*stride_sample_x + channel_gate*stride_channel_x + row0*stride_row_x;
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -606,7 +650,7 @@ static __global__ void mul_mat_vec_q(
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], kbx_gate_offset + i*stride_row_x + kbx, kqs);
                     }
                 }
             }
@@ -636,6 +680,11 @@ static __global__ void mul_mat_vec_q(
     }
 
     dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
+    if constexpr (has_fusion) {
+        if (use_gate_activation) {
+            gate_activation += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
+        }
+    }
 
     // sum up partial sums and write back result
 #pragma unroll
@@ -665,12 +714,18 @@ static __global__ void mul_mat_vec_q(
                         result *= x_scales;
                     }
                     result += x_biases[j];
-                    if (use_gate) {
-                        float gate_value = tmp_gate[j][i];
+                    if (active_x_clamp) {
+                        result = fminf(fmaxf(result, active_x_clamp_min), active_x_clamp_max);
+                    }
+                    if (use_gate || use_gate_activation) {
+                        float gate_value = use_gate ? tmp_gate[j][i] : gate_activation[j*stride_col_dst + i];
                         if constexpr (type == GGML_TYPE_NVFP4) {
                             gate_value *= gate_scales;
                         }
                         gate_value += gate_biases[j];
+                        if (active_gate_clamp) {
+                            gate_value = fminf(gate_value, active_gate_clamp_max);
+                        }
                         switch (active_glu) {
                             case GGML_GLU_OP_SWIGLU:
                                 result *= ggml_cuda_op_silu_single(gate_value);
@@ -693,7 +748,9 @@ static __global__ void mul_mat_vec_q(
     }
 
     if constexpr (!has_fusion) {
-        GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, gate_bias, x_bias, x_scale, gate_scale, tmp_gate);
+        GGML_UNUSED_VARS(use_gate, use_gate_activation, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu,
+                active_x_clamp_min, active_x_clamp_max, active_gate_clamp_max, active_x_clamp, active_gate_clamp,
+                gate_activation, gate_bias, x_bias, x_scale, gate_scale, tmp_gate);
     }
     if constexpr (type != GGML_TYPE_NVFP4) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scales, gate_scales);
@@ -792,8 +849,9 @@ static void mul_mat_vec_q_switch_fusion(
         const dim3 & block_nums, const dim3 & block_dims, const int nbytes_shared,
         const uint32_t ids_stride, cudaStream_t stream) {
 
-    const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+    const bool has_fusion = fusion.gate != nullptr || fusion.gate_activation != nullptr ||
+                            fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                            fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.x_clamp != 0;
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -850,13 +908,17 @@ static void mul_mat_vec_q_switch_ncols_dst(
     GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
-    const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
+    const uint3 channel_ratio_fd = ids ? make_uint3(nchannels_x, 0, 0)    : init_fastdiv_values(nchannels_dst / nchannels_x);
     const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst  / nsamples_x);
 
     const int device = ggml_cuda_get_device();
     const int                     cc        = ggml_cuda_info().devices[device].cc;
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
     const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
+    static const bool rdna3_q8_k1024_rows = []() {
+        const char * env = getenv("GGML_CUDA_RDNA3_Q8_K1024_ROWS");
+        return env != nullptr && strcmp(env, "0") != 0;
+    }();
 
     const bool has_ids = ids != nullptr;
 
@@ -899,6 +961,21 @@ static void mul_mat_vec_q_switch_ncols_dst(
             use = false;
         }
 
+        // Targeted RDNA3 27B / MoE decode optimization:
+        // Multi-row handling for Q4_K/Q5_K/Q2_K on wave64
+        if (table_id == MMVQ_PARAMETERS_RDNA3_0 && c_ncols_dst == 1 &&
+                (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XXS)) {
+            use = nwarps > 1 && blocks_per_row_x <= nwarps * blocks_per_iter_1warp;
+        }
+
+        // DeepSeek-V4's 1024x32768 attention Q-B projection is the dominant
+        // Q8_0 decode shape on gfx1100. Give each of the eight RDNA3 waves an
+        // independent output row instead of making all waves reduce one short
+        // K=1024 row.
+        if (rdna3_q8_k1024_rows && table_id == MMVQ_PARAMETERS_RDNA3_0 && type == GGML_TYPE_Q8_0 &&
+                c_ncols_dst == 1 && ncols_x == 1024) {
+            use = true;
+        }
         return use;
     };
 
@@ -1195,6 +1272,17 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
             fusion_local.gate = fusion->gate->data;
         }
+        if (fusion->gate_ids) {
+            GGML_ASSERT(fusion->gate_ids->type == GGML_TYPE_I32);
+            GGML_ASSERT(ids && ggml_are_same_shape(fusion->gate_ids, ids));
+            fusion_local.gate_ids = fusion->gate_ids->data;
+        }
+        if (fusion->gate_activation) {
+            GGML_ASSERT(fusion->gate_activation->type == GGML_TYPE_F32);
+            GGML_ASSERT(ggml_are_same_shape(fusion->gate_activation, dst));
+            GGML_ASSERT(ggml_are_same_stride(fusion->gate_activation, dst));
+            fusion_local.gate_activation = fusion->gate_activation->data;
+        }
         if (fusion->gate_bias) {
             GGML_ASSERT(fusion->gate_bias->type == GGML_TYPE_F32);
             GGML_ASSERT(fusion->gate_bias->ne[0] == dst->ne[0]);
@@ -1214,6 +1302,11 @@ void ggml_cuda_mul_mat_vec_q(
             fusion_local.gate_scale = fusion->gate_scale->data;
         }
         fusion_local.glu_op = fusion->glu_op;
+        fusion_local.x_clamp_min = fusion->x_clamp_min;
+        fusion_local.x_clamp_max = fusion->x_clamp_max;
+        fusion_local.gate_clamp_max = fusion->gate_clamp_max;
+        fusion_local.x_clamp = fusion->x_clamp;
+        fusion_local.gate_clamp = fusion->gate_clamp;
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.
@@ -1257,6 +1350,17 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+    static const bool mmvq_shape_trace = []() {
+        const char * value = getenv("GGML_CUDA_MMVQ_SHAPE_TRACE");
+        return value != nullptr && value[0] != '\0' && strcmp(value, "0") != 0;
+    }();
+    if (mmvq_shape_trace && src0->type == GGML_TYPE_Q8_0 && ncols_dst == 1) {
+        fprintf(stderr,
+                "MMVQ_SHAPE tensor=%s device=%d type=%d k=%lld rows=%lld channels=%lld samples=%lld ids=%d\n",
+                src0->name, ggml_cuda_get_device(), (int) src0->type, (long long) ne00, (long long) ne01,
+                (long long) ne02, (long long) ne03, ids != nullptr ? 1 : 0);
+    }
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,

@@ -925,10 +925,30 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     // iqs = 12..15 -> bq8_offset = 6, want q4_offset = 96, 100, 104, 108
 
     const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    typedef unsigned int v4ui_nt __attribute__((ext_vector_type(4)));
+    v[0] = __builtin_nontemporal_load(&q4[0]);
+    v[1] = __builtin_nontemporal_load(&q4[4]);
+
+    // 128-bit vectorized header load: dm (4B) + all scales (12B) in a single instruction (global_load_b128 slc dlc)
+    const v4ui_nt header = __builtin_nontemporal_load((const v4ui_nt*)bq4_K);
+    const unsigned int h0 = header[0];
+    const half2 dm_val = *(const half2*)&h0;
+    const unsigned int s1 = header[1];
+    const unsigned int s2 = header[2];
+    const unsigned int s3 = header[3];
+    const uint16_t scales[6] = {
+        (uint16_t)(s1), (uint16_t)(s1 >> 16),
+        (uint16_t)(s2), (uint16_t)(s2 >> 16),
+        (uint16_t)(s3), (uint16_t)(s3 >> 16)
+    };
+#else
     v[0] = q4[0];
     v[1] = q4[4];
-
     const uint16_t * scales = (const uint16_t *)bq4_K->scales;
+    const half2 dm_val = bq4_K->dm;
+#endif
+
     uint16_t aux[2];
     const int j = bq8_offset/2;
     if (j < 2) {
@@ -950,7 +970,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
+    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, dm_val, d8);
 }
 
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
@@ -967,6 +987,27 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     const int * ql = (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
     const int * qh = (const int *)(bq5_K->qh + 4 * ((iqs/2)%4));
 
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    typedef unsigned int v4ui_nt __attribute__((ext_vector_type(4)));
+    vl[0] = __builtin_nontemporal_load(&ql[0]);
+    vl[1] = __builtin_nontemporal_load(&ql[4]);
+
+    vh[0] = __builtin_nontemporal_load(&qh[0]) >> bq8_offset;
+    vh[1] = __builtin_nontemporal_load(&qh[4]) >> bq8_offset;
+
+    // 128-bit vectorized header load: dm (4B) + all scales (12B) in a single instruction (global_load_b128 slc dlc)
+    const v4ui_nt header = __builtin_nontemporal_load((const v4ui_nt*)bq5_K);
+    const unsigned int h0 = header[0];
+    const half2 dm_val = *(const half2*)&h0;
+    const unsigned int s1 = header[1];
+    const unsigned int s2 = header[2];
+    const unsigned int s3 = header[3];
+    const uint16_t scales[6] = {
+        (uint16_t)(s1), (uint16_t)(s1 >> 16),
+        (uint16_t)(s2), (uint16_t)(s2 >> 16),
+        (uint16_t)(s3), (uint16_t)(s3 >> 16)
+    };
+#else
     vl[0] = ql[0];
     vl[1] = ql[4];
 
@@ -974,6 +1015,8 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     vh[1] = qh[4] >> bq8_offset;
 
     const uint16_t * scales = (const uint16_t *)bq5_K->scales;
+    const half2 dm_val = bq5_K->dm;
+#endif
     uint16_t aux[2];
     const int j = bq8_offset/2;
     if (j < 2) {
@@ -996,7 +1039,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
         u[2*i+1] = q8[4];
     }
 
-    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8);
+    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, dm_val, d8);
 }
 
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
@@ -1008,8 +1051,15 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
     const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
 
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    const int * ql32 = (const int *)bq6_K->ql;
+    const int * qh32 = (const int *)bq6_K->qh;
+    const int vl = __builtin_nontemporal_load(&ql32[iqs]);
+    const int vh = __builtin_nontemporal_load(&qh32[(QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)]) >> vh_shift;
+#else
     const int vl = get_int_b2(bq6_K->ql, iqs);
     const int vh = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
+#endif
 
     const int8_t * scales = bq6_K->scales + scale_offset;
 
