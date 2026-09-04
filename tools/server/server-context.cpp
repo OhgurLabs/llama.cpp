@@ -3080,13 +3080,19 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
+        // lab 2026-09-04 (--prefill-chunk): while any slot is generating, cap the prompt tokens added this round so the
+        // generating slots get their next token after a chunk instead of after a full n_batch of a neighbour's prefill.
+        const int32_t n_prefill_budget = (params_base.n_prefill_chunk > 0 && !generating.empty())
+            ? std::min<int32_t>(n_batch, (int32_t) generating.size() + params_base.n_prefill_chunk)
+            : n_batch;
+
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
-                    return; // batch is full, skip remaining slots
+                if (!add_ok || batch.size() >= n_prefill_budget) {
+                    return; // batch is full (or the prefill budget for this round is spent), skip remaining slots
                 }
 
                 if (!slot.is_processing()) {
@@ -3494,7 +3500,7 @@ private:
                     const auto last_user_pos = spans.last_user_message_pos();
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_prefill_budget) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
