@@ -884,6 +884,8 @@ private:
     llama_context * ctx_tgt = nullptr;
 
     server_batch batch;
+    int32_t n_split_round = 0;   // lab 2026-09-04 split rounds counter
+
 
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
@@ -3082,9 +3084,23 @@ private:
 
         // lab 2026-09-04 (--prefill-chunk): while any slot is generating, cap the prompt tokens added this round so the
         // generating slots get their next token after a chunk instead of after a full n_batch of a neighbour's prefill.
-        const int32_t n_prefill_budget = (params_base.n_prefill_chunk > 0 && !generating.empty())
+        int32_t n_prefill_budget = (params_base.n_prefill_chunk > 0 && !generating.empty())
             ? std::min<int32_t>(n_batch, (int32_t) generating.size() + params_base.n_prefill_chunk)
             : n_batch;
+        // lab 2026-09-04 split rounds (--decode-rounds K): while slots are generating, only every (K+1)-th round admits a
+        // prefill chunk; the K rounds in between carry decode tokens only (small batch, graph-replay path), so the
+        // decoding slots run near solo speed between chunks and the time share is explicit.
+        if (params_base.n_decode_rounds > 0 && params_base.n_prefill_chunk > 0 && !generating.empty()) {
+            const bool prompt_pending = std::any_of(slots.begin(), slots.end(), [](const server_slot & sl) {
+                return sl.state == SLOT_STATE_PROCESSING_PROMPT || sl.state == SLOT_STATE_STARTED;
+            });
+            if (prompt_pending) {
+                n_split_round = (n_split_round + 1) % (params_base.n_decode_rounds + 1);
+                if (n_split_round != 0) {
+                    n_prefill_budget = (int32_t) generating.size();   // decode-only round
+                }
+            }
+        }
 
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {

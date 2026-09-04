@@ -2554,6 +2554,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.n_prefill_chunk = value;
         }
         ).set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
+            {"--decode-rounds"}, "K",
+            string_format("server: run K decode-only rounds between prefill chunks while another slot is generating (split rounds; default: %d = off; needs --prefill-chunk)", params.n_decode_rounds),
+            [](common_params & params, int value) {
+                params.n_decode_rounds = value;
+            }
+        ).set_examples({LLAMA_EXAMPLE_SERVER}));
     } else {
         add_opt(common_arg(
             {"-np", "--parallel"}, "N",
