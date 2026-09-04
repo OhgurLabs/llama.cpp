@@ -2547,15 +2547,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.n_parallel = value;
             }
         ).set_env("LLAMA_ARG_N_PARALLEL").set_examples({LLAMA_EXAMPLE_SERVER}));
-    } else {
         add_opt(common_arg(
         {"--prefill-chunk"}, "N",
         string_format("server: max prompt tokens added per scheduling round while another slot is generating; bounds decode stalls under -np > 1 (default: %d = n_batch)", params.n_prefill_chunk),
         [](common_params & params, int value) {
             params.n_prefill_chunk = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
+        ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    } else {
+        add_opt(common_arg(
             {"-np", "--parallel"}, "N",
             string_format("number of parallel sequences to decode (default: %d)", params.n_parallel),
             [](common_params & params, int value) {
