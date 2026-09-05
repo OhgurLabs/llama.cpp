@@ -2561,6 +2561,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.n_decode_rounds = value;
             }
         ).set_examples({LLAMA_EXAMPLE_SERVER}));
+        add_opt(common_arg(
+            {"--prefill-fair"}, "N",
+            string_format("server: prefill v2 (needs --prefill-chunk): per-round prompt budget = chunk x number of prefilling slots (up to n_batch), admission order rotates across slots, and prompts with <= N tokens left are admitted in decode-only rounds (default: %d = off)", params.n_prefill_fair),
+            [](common_params & params, int value) {
+                params.n_prefill_fair = value;
+            }
+        ).set_examples({LLAMA_EXAMPLE_SERVER}));
     } else {
         add_opt(common_arg(
             {"-np", "--parallel"}, "N",

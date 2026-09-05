@@ -885,6 +885,7 @@ private:
 
     server_batch batch;
     int32_t n_split_round = 0;   // lab 2026-09-04 split rounds counter
+    size_t  prefill_rr = 0;      // lab 2026-09-05 prefill v2: rotating admission start slot
 
 
     llama_model   * model_dft = nullptr;
@@ -3084,9 +3085,18 @@ private:
 
         // lab 2026-09-04 (--prefill-chunk): while any slot is generating, cap the prompt tokens added this round so the
         // generating slots get their next token after a chunk instead of after a full n_batch of a neighbour's prefill.
+        // lab 2026-09-05 (--prefill-fair, prefill v2): the chunk budget is per prefilling slot, not per round, so four seats
+        // prefilling at once get four chunks (bounded by n_batch) instead of sharing one.
+        const int32_t n_prefilling = (int32_t) std::count_if(slots.begin(), slots.end(), [](const server_slot & sl) {
+            return sl.state == SLOT_STATE_PROCESSING_PROMPT || sl.state == SLOT_STATE_STARTED;
+        });
+        const int32_t chunk_total = params_base.n_prefill_fair > 0
+            ? params_base.n_prefill_chunk * std::max<int32_t>(1, n_prefilling)
+            : params_base.n_prefill_chunk;
         int32_t n_prefill_budget = (params_base.n_prefill_chunk > 0 && !generating.empty())
-            ? std::min<int32_t>(n_batch, (int32_t) generating.size() + params_base.n_prefill_chunk)
+            ? std::min<int32_t>(n_batch, (int32_t) generating.size() + chunk_total)
             : n_batch;
+        bool decode_only_round = false;
         // lab 2026-09-04 split rounds (--decode-rounds K): while slots are generating, only every (K+1)-th round admits a
         // prefill chunk; the K rounds in between carry decode tokens only (small batch, graph-replay path), so the
         // decoding slots run near solo speed between chunks and the time share is explicit.
@@ -3097,7 +3107,10 @@ private:
             if (prompt_pending) {
                 n_split_round = (n_split_round + 1) % (params_base.n_decode_rounds + 1);
                 if (n_split_round != 0) {
-                    n_prefill_budget = (int32_t) generating.size();   // decode-only round
+                    decode_only_round = true;
+                    // v2: decode-only rounds still admit prompts with at most n_prefill_fair tokens left (agent turns are
+                    // mostly small deltas on a cached prefix; one small batch costs the round almost nothing)
+                    n_prefill_budget = (int32_t) generating.size() + (params_base.n_prefill_fair > 0 ? params_base.n_prefill_fair : 0);
                 }
             }
         }
@@ -3106,9 +3119,23 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
+            // v2: rotate the admission start slot each round so a low slot id cannot monopolise the budget
+            std::vector<server_slot *> admit_order;
+            admit_order.reserve(slots.size());
+            for (size_t i = 0; i < slots.size(); ++i) {
+                admit_order.push_back(&slots[params_base.n_prefill_fair > 0 ? (prefill_rr + i) % slots.size() : i]);
+            }
+            if (params_base.n_prefill_fair > 0 && !slots.empty()) {
+                prefill_rr = (prefill_rr + 1) % slots.size();
+            }
+            iterate(admit_order, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_prefill_budget) {
                     return; // batch is full (or the prefill budget for this round is spent), skip remaining slots
+                }
+                if (decode_only_round && params_base.n_prefill_fair > 0 &&
+                    (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) &&
+                    slot.task && (slot.task->n_tokens() - slot.prompt.n_tokens()) > params_base.n_prefill_fair) {
+                    return; // v2: big prompts wait for the prefill round; only small deltas ride along
                 }
 
                 if (!slot.is_processing()) {

@@ -455,6 +455,7 @@ struct common_params {
     int32_t n_parallel            =     1; // number of parallel sequences to decode
     int32_t n_prefill_chunk       =     0; // server: max prompt tokens per scheduling round while any slot is generating (0 = n_batch); lab 2026-09-04
     int32_t n_decode_rounds       =     0; // server: decode-only rounds between prefill chunks while any slot is generating (0 = off); lab 2026-09-04 split rounds
+    int32_t n_prefill_fair        =     0; // server: prefill v2 (lab 2026-09-05): budget scales with the number of prefilling slots, admission rotates, prompts with <= N tokens left ride in decode rounds (0 = off)
     int32_t n_sequences           =     1; // number of sequences to decode
     int32_t n_outputs_max         =     0; // max outputs in a batch (0 = n_batch)
     int32_t n_outputs_max_per_seq =     1; // max outputs per sequence
