@@ -13,6 +13,7 @@
 
 #include <map>
 #include <vector>
+#include <cstdlib>
 
 struct llama_model;
 class llama_batch_allocr;
@@ -46,6 +47,12 @@ struct llama_context {
                   llama_context_params params);
 
     ~llama_context();
+
+    // LAB timer (experiment, env LAB_QSA_TIMER)
+    const bool lab_timer_on = getenv("LAB_QSA_TIMER") != nullptr;
+    int64_t lab_t_decode = 0, lab_t_set_inputs = 0, lab_t_graph_compute = 0, lab_t_logits = 0;
+    int64_t lab_n_decode = 0, lab_n_decode_big = 0, lab_n_tokens = 0;
+    void lab_print_timers(const char * when);
 
     // reserve a new backend scheduler (if needed)
     // for example, when:

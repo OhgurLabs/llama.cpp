@@ -1651,6 +1651,14 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+// LAB timer accumulators (ns), env-gated at the call sites in llama-context; read via ggml_backend_lab_sched_times
+static int64_t g_lab_t_cpu_compute = 0, g_lab_t_copy = 0, g_lab_t_wait = 0, g_lab_t_gpu_issue = 0;
+static int64_t g_lab_n_cpu_splits = 0, g_lab_n_splits = 0;
+void ggml_backend_lab_sched_times(int64_t * t_cpu_compute, int64_t * t_copy, int64_t * t_wait, int64_t * t_gpu_issue, int64_t * n_cpu_splits, int64_t * n_splits) {
+    *t_cpu_compute = g_lab_t_cpu_compute; *t_copy = g_lab_t_copy; *t_wait = g_lab_t_wait; *t_gpu_issue = g_lab_t_gpu_issue; *n_cpu_splits = g_lab_n_cpu_splits; *n_splits = g_lab_n_splits;
+}
+static bool ggml_backend_lab_timer_on() { static const bool v = getenv("LAB_QSA_TIMER") != nullptr; return v; }
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -1666,6 +1674,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
+        const bool lab_t = ggml_backend_lab_timer_on();
+        const int64_t lab_t0 = lab_t ? ggml_time_us() : 0;
+        if (lab_t) { g_lab_n_splits++; }
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
@@ -1675,6 +1686,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
             }
         }
+        const int64_t lab_t1 = lab_t ? ggml_time_us() : 0;
+        if (lab_t) { g_lab_t_wait += (lab_t1 - lab_t0) * 1000; }
 
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -1799,8 +1812,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const int64_t lab_t2 = lab_t ? ggml_time_us() : 0;
+        if (lab_t) { g_lab_t_copy += (lab_t2 - lab_t1) * 1000; }
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (lab_t) {
+                const int64_t dt = (ggml_time_us() - lab_t2) * 1000;
+                if (split_backend_id == sched->n_backends - 1) { g_lab_t_cpu_compute += dt; g_lab_n_cpu_splits++; } else { g_lab_t_gpu_issue += dt; }
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }

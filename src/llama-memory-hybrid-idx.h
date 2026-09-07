@@ -158,3 +158,6 @@ private:
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;
 };
+
+// LAB timer accessor (experiment)
+void llama_lab_qsa_times(int64_t * ns, int64_t * calls);

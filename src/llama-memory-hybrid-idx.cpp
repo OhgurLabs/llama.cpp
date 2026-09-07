@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "llama-memory-hybrid-idx.h"
 
 #include "llama-impl.h"
@@ -266,6 +267,11 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
 }
 
+// LAB timer: cumulative wall time of set_input_qsa (ns) and call count
+static int64_t g_lab_qsa_ns = 0, g_lab_qsa_calls = 0;
+void llama_lab_qsa_times(int64_t * ns, int64_t * calls) { *ns = g_lab_qsa_ns; *calls = g_lab_qsa_calls; }
+struct llama_lab_qsa_scope { int64_t t0; bool on; llama_lab_qsa_scope() { static const bool v = getenv("LAB_QSA_TIMER") != nullptr; on = v; t0 = on ? ggml_time_us() : 0; } ~llama_lab_qsa_scope() { if (on) { g_lab_qsa_ns += (ggml_time_us() - t0) * 1000; g_lab_qsa_calls++; } } };
+
 void llama_memory_hybrid_idx::set_input_qsa(
         ggml_tensor * cell_blk,
         ggml_tensor * blk_cells,
@@ -274,6 +280,7 @@ void llama_memory_hybrid_idx::set_input_qsa(
         const llama_ubatch * ubatch,
         uint32_t ratio,
         bool blk_bias) const {
+    llama_lab_qsa_scope lab_scope;
     GGML_ASSERT(ratio > 0);
     GGML_ASSERT(get_mem_idx() != nullptr);
 

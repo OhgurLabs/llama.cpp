@@ -375,6 +375,9 @@ extern "C" {
     };
     GGML_API const char * ggml_backend_meta_split_axis_name(enum ggml_backend_meta_split_axis split_axis);
 
+    // LAB timer (experiment): cumulative sched times in ns
+    GGML_API void ggml_backend_lab_sched_times(int64_t * t_cpu_compute, int64_t * t_copy, int64_t * t_wait, int64_t * t_gpu_issue, int64_t * n_cpu_splits, int64_t * n_splits);
+
     struct ggml_backend_meta_split_state {
         enum ggml_backend_meta_split_axis axis;
 

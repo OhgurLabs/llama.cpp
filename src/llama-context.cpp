@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-memory-hybrid-idx.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -478,7 +479,20 @@ llama_context::llama_context(
     }
 }
 
+void llama_context::lab_print_timers(const char * when) {
+    if (!lab_timer_on) { return; }
+    int64_t sc_cpu = 0, sc_copy = 0, sc_wait = 0, sc_issue = 0, sc_ncpu = 0, sc_nsplit = 0, qsa_ns = 0, qsa_calls = 0;
+    ggml_backend_lab_sched_times(&sc_cpu, &sc_copy, &sc_wait, &sc_issue, &sc_ncpu, &sc_nsplit);
+    llama_lab_qsa_times(&qsa_ns, &qsa_calls);
+    const double n = std::max<int64_t>(1, lab_n_decode);
+    LLAMA_LOG_WARN("LAB_QSA_TIMER[%s] ctx=%p decodes=%lld (n_tokens>=8: %lld, tokens %lld) per-decode ms: total %.2f set_inputs %.2f graph_compute %.2f logits_get %.2f | PROCESS-WIDE cumulative ms: qsa_set_input %.1f (%lld calls, %.3f ms/call) sched_cpu_compute %.1f (%lld cpu splits of %lld) sched_copy %.1f sched_wait %.1f sched_gpu_issue %.1f\n",
+        when, (void *) this, (long long) lab_n_decode, (long long) lab_n_decode_big, (long long) lab_n_tokens,
+        lab_t_decode / 1000.0 / n, lab_t_set_inputs / 1000.0 / n, lab_t_graph_compute / 1000.0 / n, lab_t_logits / 1000.0 / n,
+        qsa_ns / 1e6, (long long) qsa_calls, qsa_calls ? qsa_ns / 1e6 / qsa_calls : 0.0, sc_cpu / 1e6, (long long) sc_ncpu, (long long) sc_nsplit, sc_copy / 1e6, sc_wait / 1e6, sc_issue / 1e6);
+}
+
 llama_context::~llama_context() {
+    lab_print_timers("teardown");
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -1385,12 +1399,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        const int64_t lab_t0 = lab_timer_on ? ggml_time_us() : 0;
         res->set_inputs(&ubatch);
+        if (lab_timer_on) { lab_t_set_inputs += ggml_time_us() - lab_t0; }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t lab_t1 = lab_timer_on ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (lab_timer_on) { lab_t_graph_compute += ggml_time_us() - lab_t1; }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -1641,6 +1659,16 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    struct lab_decode_scope {
+        llama_context * c; int64_t t0; uint32_t n_tokens;
+        lab_decode_scope(llama_context * c_, uint32_t n) : c(c_), t0(c_->lab_timer_on ? ggml_time_us() : 0), n_tokens(n) {}
+        ~lab_decode_scope() {
+            if (!c->lab_timer_on) return;
+            c->lab_t_decode += ggml_time_us() - t0; c->lab_n_decode++; c->lab_n_tokens += n_tokens;
+            if (n_tokens >= 8) c->lab_n_decode_big++;
+            if (c->lab_n_decode % 500 == 0) c->lab_print_timers("periodic");
+        }
+    } lab_scope(this, (uint32_t) batch_inp.n_tokens);
     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
@@ -1880,7 +1908,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+                const int64_t lab_t2 = lab_timer_on ? ggml_time_us() : 0;
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (lab_timer_on) { lab_t_logits += ggml_time_us() - lab_t2; }
             }
         }
 
