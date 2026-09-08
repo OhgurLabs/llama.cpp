@@ -485,9 +485,10 @@ void llama_context::lab_print_timers(const char * when) {
     ggml_backend_lab_sched_times(&sc_cpu, &sc_copy, &sc_wait, &sc_issue, &sc_ncpu, &sc_nsplit);
     llama_lab_qsa_times(&qsa_ns, &qsa_calls);
     const double n = std::max<int64_t>(1, lab_n_decode);
-    LLAMA_LOG_WARN("LAB_QSA_TIMER[%s] ctx=%p decodes=%lld (n_tokens>=8: %lld, tokens %lld) per-decode ms: total %.2f set_inputs %.2f graph_compute %.2f logits_get %.2f | PROCESS-WIDE cumulative ms: qsa_set_input %.1f (%lld calls, %.3f ms/call) sched_cpu_compute %.1f (%lld cpu splits of %lld) sched_copy %.1f sched_wait %.1f sched_gpu_issue %.1f\n",
+    LLAMA_LOG_WARN("LAB_QSA_TIMER[%s] ctx=%p decodes=%lld (n_tokens>=8: %lld, tokens %lld) per-decode ms: total %.2f set_inputs %.2f graph_compute %.2f logits_get %.2f | ctx cumulative ms: total %.1f set_inputs %.1f graph_compute %.1f | PROCESS-WIDE cumulative ms: qsa_set_input %.1f (%lld calls, %.3f ms/call) sched_cpu_compute %.1f (%lld cpu splits of %lld) sched_copy %.1f sched_wait %.1f sched_gpu_issue %.1f\n",
         when, (void *) this, (long long) lab_n_decode, (long long) lab_n_decode_big, (long long) lab_n_tokens,
         lab_t_decode / 1000.0 / n, lab_t_set_inputs / 1000.0 / n, lab_t_graph_compute / 1000.0 / n, lab_t_logits / 1000.0 / n,
+        lab_t_decode / 1000.0, lab_t_set_inputs / 1000.0, lab_t_graph_compute / 1000.0,
         qsa_ns / 1e6, (long long) qsa_calls, qsa_calls ? qsa_ns / 1e6 / qsa_calls : 0.0, sc_cpu / 1e6, (long long) sc_ncpu, (long long) sc_nsplit, sc_copy / 1e6, sc_wait / 1e6, sc_issue / 1e6);
 }
 
@@ -1666,7 +1667,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
             if (!c->lab_timer_on) return;
             c->lab_t_decode += ggml_time_us() - t0; c->lab_n_decode++; c->lab_n_tokens += n_tokens;
             if (n_tokens >= 8) c->lab_n_decode_big++;
-            if (c->lab_n_decode % 500 == 0) c->lab_print_timers("periodic");
+            static const int64_t every = [] { const char * e = getenv("LAB_QSA_TIMER_EVERY"); return e ? atoll(e) : 500; }();
+            if (every > 0 && c->lab_n_decode % every == 0) c->lab_print_timers("periodic");
         }
     } lab_scope(this, (uint32_t) batch_inp.n_tokens);
     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
