@@ -1,4 +1,6 @@
 #include "models.h"
+
+#include <cstdlib>
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -702,10 +704,17 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias);
+        if (cache_on) {
+            mctx->get_mem_hybrid_idx()->set_input_qsa_planned(cell_blk, blk_cells, blk_pos, bias, new_blk_idx, new_blk_cells, new_blk_pos, all_idx, ratio);
+        } else {
+            mctx->set_input_qsa(cell_blk, blk_cells, blk_pos, bias, ubatch, ratio, blk_bias);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
+        if (cache_on) {
+            return false; // LAB step B: the plan (which rows to pool) is computed at build time, so every ubatch rebuilds
+        }
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
 
         const auto * idx = mctx->get_idx();
@@ -738,6 +747,13 @@ public:
     ggml_tensor * blk_cells = nullptr;   // I32 [ratio*n_blocks, n_stream]
     ggml_tensor * blk_pos   = nullptr;   // I32 [4*n_blocks*n_stream]
     ggml_tensor * bias      = nullptr;   // F32 [n_blocks or n_kv, n_tokens/n_stream, n_stream]
+
+    // LAB step B incremental inputs (cache_on)
+    bool          cache_on      = false;
+    ggml_tensor * new_blk_idx   = nullptr;   // I64 [n_new_max, n_stream]
+    ggml_tensor * new_blk_cells = nullptr;   // I32 [ratio*n_new_max, n_stream]
+    ggml_tensor * new_blk_pos   = nullptr;   // I32 [4*n_new_max*n_stream]
+    ggml_tensor * all_idx       = nullptr;   // I64 [n_blocks], full-repool ubatches only
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t ratio;
@@ -780,6 +796,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     // nothing above depends on the layer, so the layers sharing a ratio share one input set
     llm_graph_input_qsa * inp = nullptr;
 
+    // LAB step B: resident pooled keys (env LAB_QSA_CACHE=1); the plan runs once per ubatch at build time
+    const llama_memory_hybrid_idx * mem_hyb = mctx_hyb->get_mem_hybrid_idx();
+    const bool cache_on = mem_hyb->qsa_cache_on() && mem_hyb->qsa_cache_tensor(il) != nullptr;
+    static const bool shadow_on = getenv("LAB_QSA_SHADOW") != nullptr;
+
     const auto it = qsa_inps.find((uint32_t) r);
     if (it != qsa_inps.end()) {
         inp = it->second;
@@ -797,6 +818,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_set_input(qsa->blk_pos);
         ggml_set_input(qsa->bias);
 
+        if (cache_on) {
+            const auto & pl = mem_hyb->qsa_plan(&ubatch, (uint32_t) r, blk_bias, (uint32_t) n_kv, (uint32_t) n_stream);
+            qsa->cache_on = true;
+            if (pl.full) {
+                qsa->all_idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_blocks);
+                ggml_set_input(qsa->all_idx);
+            } else {
+                const int64_t nn = pl.n_new_max;
+                qsa->new_blk_idx   = ggml_new_tensor_2d(ctx0, GGML_TYPE_I64, nn, n_stream);
+                qsa->new_blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*nn, n_stream);
+                qsa->new_blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*nn*n_stream);
+                ggml_set_input(qsa->new_blk_idx);
+                ggml_set_input(qsa->new_blk_cells);
+                ggml_set_input(qsa->new_blk_pos);
+            }
+        }
+
         inp = qsa.get();
         res->add_input(std::move(qsa));
         qsa_inps.emplace((uint32_t) r, inp);
@@ -813,31 +851,67 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     ggml_tensor * k_all = mctx_idx->get_k(ctx0, il);
     k_all = ggml_view_3d(ctx0, k_all, idx_dim, n_kv, n_stream, k_all->nb[2], k_all->nb[3], 0);
 
-    // gathers per stream: blk_cells row s indexes stream s's own cells
-    ggml_tensor * members = ggml_get_rows(ctx0, k_all, inp->blk_cells);
-    members = ggml_reshape_4d(ctx0, members, idx_dim, r, n_blocks, n_stream);
+    // pool a set of blocks: gather their member cells, mean, norm, rope. The SAME op sequence serves the full path
+    // (cells = blk_cells, n = n_blocks, pos = blk_pos) and the incremental path (cells = new_blk_cells, n = n_new_max,
+    // pos = new_blk_pos), so a cached row is bit-equal to the row the full path would produce.
+    auto pool_blocks = [&](ggml_tensor * cells, int64_t n, ggml_tensor * pos) -> ggml_tensor * {
+        // gathers per stream: the cells row s indexes stream s's own cells
+        ggml_tensor * members = ggml_get_rows(ctx0, k_all, cells);
+        members = ggml_reshape_4d(ctx0, members, idx_dim, r, n, n_stream);
 
-    // mean over the block members; r is small, so summing slices beats a transpose plus sum_rows
+        // mean over the block members; r is small, so summing slices beats a transpose plus sum_rows
+        ggml_tensor * pooled = nullptr;
+        for (int64_t i = 0; i < r; ++i) {
+            ggml_tensor * slice = ggml_cont(ctx0,
+                    ggml_view_3d(ctx0, members, idx_dim, n, n_stream,
+                            members->nb[2], members->nb[3], i*members->nb[1]));
+            pooled = pooled ? ggml_add(ctx0, pooled, slice) : slice;
+        }
+        pooled = ggml_scale(ctx0, pooled, 1.0f/(float) r);
+        cb(pooled, "indexer_k_pooled", il);
+
+        // count blocks along ne1: rms_norm launches gridDim.y = ne2, capped at 65535, and 262144/4 = 65536
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n*n_stream, 1);
+        pooled = build_norm(pooled, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+
+        // rope wants [n_dims, n_head, n_tokens]: lay every stream's blocks flat, split after.
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n*n_stream);
+        pooled = ggml_rope_multi(ctx0, pooled, pos, nullptr,
+                n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n, n_stream);
+        return pooled;
+    };
+
     ggml_tensor * pooled = nullptr;
-    for (int64_t i = 0; i < r; ++i) {
-        ggml_tensor * slice = ggml_cont(ctx0,
-                ggml_view_3d(ctx0, members, idx_dim, n_blocks, n_stream,
-                        members->nb[2], members->nb[3], i*members->nb[1]));
-        pooled = pooled ? ggml_add(ctx0, pooled, slice) : slice;
+    if (!cache_on) {
+        pooled = pool_blocks(inp->blk_cells, n_blocks, inp->blk_pos);
+    } else {
+        ggml_tensor * cache = mem_hyb->qsa_cache_tensor(il);
+        const int64_t nbmax1 = cache->ne[1];
+        const uint32_t s0 = mctx_hyb->get_idx_s0();
+        ggml_tensor * cache_rows = ggml_view_3d(ctx0, cache, idx_dim, nbmax1, n_stream, cache->nb[1], cache->nb[2], (size_t) s0*cache->nb[2]);
+        ggml_tensor * written = nullptr;
+        if (inp->all_idx) {
+            // full repool: every row of every stream is rewritten from the old path
+            ggml_tensor * full = pool_blocks(inp->blk_cells, n_blocks, inp->blk_pos);
+            written = ggml_set_rows(ctx0, cache_rows, full, inp->all_idx);
+        } else {
+            ggml_tensor * fresh = pool_blocks(inp->new_blk_cells, inp->new_blk_idx->ne[0], inp->new_blk_pos);
+            cb(fresh, "indexer_k_fresh", il);
+            written = ggml_set_rows(ctx0, cache_rows, fresh, inp->new_blk_idx);
+        }
+        cb(written, "indexer_k_cache_write", il);
+        ggml_build_forward_expand(gf, written);
+        pooled = ggml_view_3d(ctx0, cache, idx_dim, n_blocks, n_stream, cache->nb[1], cache->nb[2], (size_t) s0*cache->nb[2]);
+        if (shadow_on) {
+            ggml_tensor * full = pool_blocks(inp->blk_cells, n_blocks, inp->blk_pos);
+            cb(full, "indexer_k_shadow", il);
+            ggml_set_output(full);
+            ggml_build_forward_expand(gf, full);
+            llama_lab_qsa_shadow_list().push_back({ il, full, cache, (int64_t) n_blocks, (int64_t) n_stream, (int64_t) s0 });
+        }
     }
-    pooled = ggml_scale(ctx0, pooled, 1.0f/(float) r);
-    cb(pooled, "indexer_k_pooled", il);
-
-    // count blocks along ne1: rms_norm launches gridDim.y = ne2, capped at 65535, and 262144/4 = 65536
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks*n_stream, 1);
-    pooled = build_norm(pooled, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
-
-    // rope wants [n_dims, n_head, n_tokens]: lay every stream's blocks flat, split after.
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_blocks*n_stream);
-    pooled = ggml_rope_multi(ctx0, pooled, inp->blk_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, n_blocks, n_stream);
     cb(pooled, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
