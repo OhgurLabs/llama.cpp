@@ -712,10 +712,24 @@ public:
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        if (cache_on) {
-            return false; // LAB step B: the plan (which rows to pool) is computed at build time, so every ubatch rebuilds
-        }
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        if (cache_on) {
+            // LAB step B: recompute the plan for the new ubatch here; the graph is reusable iff the plan's shape matches
+            // (same mode, same padded new-row count) on top of the base shape checks below. set_input then copies from
+            // this plan. (Opus review: rebuilding every ubatch caused HIP-graph capture churn and the shallow loss.)
+            const auto * idx = mctx->get_idx();
+            if (idx == nullptr) { return false; }
+            const int64_t n_kv = idx->get_n_kv(), n_stream = mctx->get_n_stream();
+            if (params.ubatch.n_tokens % n_stream != 0) { return false; }
+            const auto * mem_hyb = mctx->get_mem_hybrid_idx();
+            std::vector<std::vector<uint32_t>> written(n_stream);
+            const auto & si = idx->get_sinfo_cur();
+            for (int64_t st = 0; st < n_stream && st < (int64_t) si.idxs.size(); ++st) { written[st].assign(si.idxs[st].begin(), si.idxs[st].end()); }
+            const auto & pl = mem_hyb->qsa_plan(&params.ubatch, ratio, blk_bias, (uint32_t) n_kv, (uint32_t) n_stream, &written);
+            if (pl.full != (all_idx != nullptr)) { return false; }
+            if (!pl.full && (new_blk_idx == nullptr || new_blk_idx->ne[0] != (int64_t) pl.n_new_max)) { return false; }
+            if (pl.full && all_idx->ne[0] != (int64_t) pl.n_blocks) { return false; }
+        }
 
         const auto * idx = mctx->get_idx();
         if (idx == nullptr) {
