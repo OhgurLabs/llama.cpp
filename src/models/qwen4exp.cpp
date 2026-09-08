@@ -917,7 +917,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         }
         cb(written, "indexer_k_cache_write", il);
         if (!inp->all_idx) { ggml_build_forward_expand(gf, written); }
-        pooled = ggml_view_3d(ctx0, cache, idx_dim, n_blocks, n_stream, cache->nb[1], cache->nb[2], (size_t) s0*cache->nb[2]);
+        // The score GEMM must see EXACTLY the operand the full path produces: a contiguous [idx_dim, n_blocks, n_stream] f32
+        // tensor. A strided view of the cache (batch stride = n_blocks_max+1 rows) makes the BLAS pick a different kernel,
+        // the scores differ at rounding level, and ReLU ties at the top-k boundary then select different blocks. The cont is
+        // one plain copy of n_blocks x 128 x 4 B per stream per layer.
+        pooled = ggml_cont(ctx0, ggml_view_3d(ctx0, cache, idx_dim, n_blocks, n_stream, cache->nb[1], cache->nb[2], (size_t) s0*cache->nb[2]));
         if (shadow_on) {
             ggml_tensor * full = pool_blocks(inp->blk_cells, n_blocks, inp->blk_pos);
             cb(full, "indexer_k_shadow", il);
