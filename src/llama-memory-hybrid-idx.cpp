@@ -109,6 +109,8 @@ ggml_tensor * llama_memory_hybrid_idx::qsa_cache_tensor(int32_t il) const {
 
 void llama_memory_hybrid_idx::qsa_cache_invalidate(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     if (!qsa_cache_enabled) { return; }
+    static const bool trace = getenv("LAB_QSA_PLAN_TRACE") != nullptr;
+    if (trace) { LLAMA_LOG_WARN("LAB_QSA_INVALIDATE seq=%d p0=%d p1=%d\n", (int) seq_id, (int) p0, (int) p1); }
     const int32_t r = 4; // erase granularity uses the stored block first position; ratio is uniform (asserted at init)
     for (size_t s = 0; s < qsa_entries.size(); s++) {
         if (seq_id >= 0 && (llama_seq_id) s != seq_id) { continue; }
@@ -402,28 +404,50 @@ const llama_memory_hybrid_idx::qsa_plan_t & llama_memory_hybrid_idx::qsa_plan(co
             if (same) { for (int sec = 0; sec < 4; ++sec) { if (e.pos[sec] != pos4[sec]) { same = false; break; } } }
             if (same) { for (int64_t k = 0; k < r; ++k) { if (written(cb[k])) { same = false; break; } } }
             if (!same) {
-                pl.new_rows[s].push_back((int32_t) b);
-                for (int64_t k = 0; k < r; ++k) { e.cells[k] = cb[k]; }
-                for (int sec = 0; sec < 4; ++sec) { e.pos[sec] = pos4[sec]; }
-                e.valid = true;
-                P[b] = ranked ? -1 : pos4[0];
+                pl.new_rows[s].push_back((int32_t) b);   // committed in set_input_qsa_planned, never here (reserve graphs are not computed)
             }
         }
+        (void) P;
         n_new_max = std::max(n_new_max, pl.new_rows[s].size());
     }
+    pl.ranked = ranked;
+    pl.committed = false;
     // budget: pad to 32; beyond 512 rows in one stream the graph pools everything (prefill chunks, first token, restores)
     const size_t budget = 512;
     pl.full = n_new_max > budget;
     pl.n_new_max = pl.full ? (uint32_t) n_blocks : (uint32_t) std::max<size_t>(32, (n_new_max + 31) / 32 * 32);
     if (pl.full) { for (int64_t s = 0; s < n_ns; ++s) { pl.new_rows[s].clear(); for (int64_t b = 0; b < n_blocks; ++b) { pl.new_rows[s].push_back((int32_t) b); } } }
+    static const bool trace = getenv("LAB_QSA_PLAN_TRACE") != nullptr;
+    if (trace) {
+        std::string per;
+        for (int64_t s = 0; s < n_ns; ++s) { per += " seq" + std::to_string(pl.stream_seq[s]) + ":" + std::to_string(pl.new_rows[s].size()); }
+        LLAMA_LOG_WARN("LAB_QSA_PLAN n_tokens=%lld n_ns=%u n_kv=%u n_blocks=%u full=%d n_new_max=%u new_rows%s\n", (long long) n_tokens, n_ns, n_kv, pl.n_blocks, (int) pl.full, pl.n_new_max, per.c_str());
+    }
     return pl;
 }
 
 void llama_memory_hybrid_idx::set_input_qsa_planned(ggml_tensor * cell_blk, ggml_tensor * blk_cells, ggml_tensor * blk_pos, ggml_tensor * bias,
                                                     ggml_tensor * new_blk_idx, ggml_tensor * new_blk_cells, ggml_tensor * new_blk_pos, ggml_tensor * all_idx,
                                                     uint32_t ratio) const {
-    const auto & pl = qsa_plan_cur;
+    auto & pl = qsa_plan_cur;
     GGML_ASSERT(pl.ratio == ratio);
+    GGML_ASSERT(!pl.committed && "set_input_qsa_planned called twice for one plan");
+    // commit: the rows this graph pools become the entries (tuple = the arrays the graph gathers with)
+    {
+        const int64_t rr = ratio, nb = pl.n_blocks, ns = pl.n_ns;
+        for (int64_t s = 0; s < ns; ++s) {
+            const llama_seq_id seq = pl.stream_seq[s];
+            auto & E = qsa_entries[seq]; auto & P = qsa_row_pos[seq];
+            for (int32_t b : pl.new_rows[s]) {
+                qsa_entry & e = E[b];
+                for (int64_t k = 0; k < rr; ++k) { e.cells[k] = pl.blk_cells[(size_t) s*(rr*nb) + b*rr + k]; }
+                for (int sec = 0; sec < 4; ++sec) { e.pos[sec] = pl.blk_pos[(size_t) sec*(nb*ns) + s*nb + b]; }
+                e.valid = true;
+                P[b] = pl.ranked ? -1 : e.pos[0];
+            }
+        }
+        pl.committed = true;
+    }
     GGML_ASSERT((int64_t) pl.cell_blk.size()  == cell_blk->ne[0]*cell_blk->ne[1]);
     GGML_ASSERT((int64_t) pl.blk_cells.size() == blk_cells->ne[0]*blk_cells->ne[1]);
     GGML_ASSERT((int64_t) pl.blk_pos.size()   == blk_pos->ne[0]);

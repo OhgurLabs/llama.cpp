@@ -100,6 +100,8 @@ public:
         std::vector<float>   bias;
         std::vector<std::vector<int32_t>> new_rows; // per stream: block rows to pool in this ubatch
         std::vector<uint32_t> stream_seq;           // seq id per stream
+        bool    ranked = false;
+        bool    committed = false;                  // entries are written only when set_input runs (reserve graphs never do)
         int64_t ubatch_uid = -1;
     };
     bool qsa_cache_on() const { return qsa_cache_enabled; }
