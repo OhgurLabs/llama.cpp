@@ -2,6 +2,8 @@
 
 #include "llama-memory-hybrid.h"
 
+#include "ggml-cpp.h"
+
 #include <memory>
 #include <vector>
 
@@ -87,7 +89,46 @@ public:
                        ggml_tensor * bias, const llama_ubatch * ubatch, uint32_t ratio,
                        bool blk_bias) const;
 
+    // LAB step B (env LAB_QSA_CACHE=1): resident pooled/rotated indexer keys, one f32 row per block per seq per layer.
+    // See PLAN-stepB.md. The per-ubatch scan runs once at graph build time (qsa_plan) and set_input copies from the plan.
+    struct qsa_plan_t {
+        uint32_t ratio = 0, n_kv = 0, n_ns = 0, n_blocks = 0, n_tps = 0;
+        bool     blk_bias = false;
+        bool     full = false;                     // too many new rows: graph pools everything and rewrites the whole cache
+        uint32_t n_new_max = 0;                    // padded per-stream new-row budget used by the graph
+        std::vector<int32_t> cell_blk, blk_cells, blk_pos;
+        std::vector<float>   bias;
+        std::vector<std::vector<int32_t>> new_rows; // per stream: block rows to pool in this ubatch
+        std::vector<uint32_t> stream_seq;           // seq id per stream
+        int64_t ubatch_uid = -1;
+    };
+    bool qsa_cache_on() const { return qsa_cache_enabled; }
+    ggml_tensor * qsa_cache_tensor(int32_t il) const;        // [idx_dim, n_blocks_max + 1, n_seq_max] f32, or nullptr
+    uint32_t qsa_n_blocks_max() const { return qsa_nbmax; }
+    // build-time: run the scan, decide the new rows, return the plan (kept until set_input copies it)
+    const qsa_plan_t & qsa_plan(const llama_ubatch * ubatch, uint32_t ratio, bool blk_bias, uint32_t n_kv, uint32_t n_ns) const;
+    // set-inputs time: copy the planned arrays, fill the incremental inputs (new_blk_idx I64 [n_new_max, ns], new_blk_cells I32
+    // [r*n_new_max, ns], new_blk_pos I32 [4*n_new_max*ns]); all_idx I64 [n_blocks] is filled when the plan is full
+    void set_input_qsa_planned(ggml_tensor * cell_blk, ggml_tensor * blk_cells, ggml_tensor * blk_pos, ggml_tensor * bias,
+                               ggml_tensor * new_blk_idx, ggml_tensor * new_blk_cells, ggml_tensor * new_blk_pos, ggml_tensor * all_idx,
+                               uint32_t ratio) const;
+    void qsa_cache_invalidate(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;  // p0 < 0: whole seq; seq_id < 0: all
+
 private:
+    // the shared scan body: writes the four arrays through raw pointers (tensor data or plan vectors)
+    void scan_qsa(int32_t * dst_cell_blk, int32_t * dst_blk_cells, int32_t * dst_blk_pos, float * dst_bias,
+                  int64_t n_kv, int64_t n_ns, int64_t n_blocks, const llama_ubatch * ubatch, uint32_t ratio, bool blk_bias,
+                  std::vector<uint32_t> * stream_seq, bool * ranked_out) const;
+
+    bool     qsa_cache_enabled = false;
+    uint32_t qsa_nbmax = 0;
+    std::vector<ggml_tensor *> qsa_cache_l;                                  // per layer, nullptr where no indexer
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> qsa_ctxs_bufs;
+    struct qsa_entry { int32_t cells[64]; int32_t pos[4]; bool valid; };     // r <= 64 asserted by the scan
+    mutable std::vector<std::vector<qsa_entry>> qsa_entries;                  // [seq][row]
+    mutable std::vector<std::vector<int32_t>>   qsa_row_pos;                  // [seq][row]: block first position for range erase
+    mutable qsa_plan_t qsa_plan_cur;
+
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);
@@ -145,6 +186,10 @@ public:
                        ggml_tensor * bias, const llama_ubatch * ubatch, uint32_t ratio,
                        bool blk_bias) const;
 
+    // LAB step B pass-throughs
+    const llama_memory_hybrid_idx * get_mem_hybrid_idx() const { return mem; }
+    uint32_t get_idx_s0() const;   // first stream (seq) of the current indexer slot info
+
 private:
     const llama_memory_hybrid_idx * mem = nullptr;
 
@@ -161,3 +206,7 @@ private:
 
 // LAB timer accessor (experiment)
 void llama_lab_qsa_times(int64_t * ns, int64_t * calls);
+
+// LAB step B shadow validator registry: filled by the graph builder, consumed by llama_context after compute
+struct llama_lab_qsa_shadow_item { int il; ggml_tensor * full; ggml_tensor * cache; int64_t n_blocks; int64_t n_stream; int64_t s0; };
+std::vector<llama_lab_qsa_shadow_item> & llama_lab_qsa_shadow_list();
