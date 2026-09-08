@@ -893,16 +893,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_tensor * cache_rows = ggml_view_3d(ctx0, cache, idx_dim, nbmax1, n_stream, cache->nb[1], cache->nb[2], (size_t) s0*cache->nb[2]);
         ggml_tensor * written = nullptr;
         if (inp->all_idx) {
-            // full repool: every row of every stream is rewritten from the old path
-            ggml_tensor * full = pool_blocks(inp->blk_cells, n_blocks, inp->blk_pos);
-            written = ggml_set_rows(ctx0, cache_rows, full, inp->all_idx);
+            // full repool in CHUNKS of rows: bounds the scratch (the reserve graph is a full repool at n_blocks_max) to one
+            // chunk's members/pooled tensors instead of the whole context. Pooling is per row (gather, the r slice adds in
+            // fixed order, scale, row-wise rms_norm, per-row rope): no op reduces across rows, so every element sees the same
+            // operand sequence whichever chunk it lands in and the result is bit-equal to the unchunked path.
+            static const int64_t chunk = [] { const char * e = getenv("LAB_QSA_CHUNK"); return e ? std::max<int64_t>(64, atoll(e)) : (int64_t) 2048; }();
+            for (int64_t c0 = 0; c0 < n_blocks; c0 += chunk) {
+                const int64_t nc = std::min<int64_t>(chunk, n_blocks - c0);
+                ggml_tensor * cells_c = ggml_view_2d(ctx0, inp->blk_cells, r*nc, n_stream, inp->blk_cells->nb[1], (size_t) c0*r*sizeof(int32_t));
+                // blk_pos is laid out [sec][stream][block]; a [nc, n_stream, 4] strided view made contiguous gives the same layout for the chunk
+                ggml_tensor * pos_c = ggml_view_3d(ctx0, inp->blk_pos, nc, n_stream, 4, (size_t) n_blocks*sizeof(int32_t), (size_t) n_blocks*n_stream*sizeof(int32_t), (size_t) c0*sizeof(int32_t));
+                pos_c = ggml_reshape_1d(ctx0, ggml_cont(ctx0, pos_c), 4*nc*n_stream);
+                ggml_tensor * idx_c = ggml_view_1d(ctx0, inp->all_idx, nc, (size_t) c0*sizeof(int64_t));
+                ggml_tensor * pooled_c = pool_blocks(cells_c, nc, pos_c);
+                ggml_tensor * w = ggml_set_rows(ctx0, cache_rows, pooled_c, idx_c);
+                ggml_build_forward_expand(gf, w);
+                written = w;
+            }
         } else {
             ggml_tensor * fresh = pool_blocks(inp->new_blk_cells, inp->new_blk_idx->ne[0], inp->new_blk_pos);
             cb(fresh, "indexer_k_fresh", il);
             written = ggml_set_rows(ctx0, cache_rows, fresh, inp->new_blk_idx);
         }
         cb(written, "indexer_k_cache_write", il);
-        ggml_build_forward_expand(gf, written);
+        if (!inp->all_idx) { ggml_build_forward_expand(gf, written); }
         pooled = ggml_view_3d(ctx0, cache, idx_dim, n_blocks, n_stream, cache->nb[1], cache->nb[2], (size_t) s0*cache->nb[2]);
         if (shadow_on) {
             ggml_tensor * full = pool_blocks(inp->blk_cells, n_blocks, inp->blk_pos);
