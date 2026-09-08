@@ -36,3 +36,8 @@ Tree: branch lab-stepb, the golden commit 2f97fdd via the timer commits (67252c4
 6. COMMITS: (a) this plan; (b) memory: cache tensors, entries, hooks, new-list emission; (c) graph path + s0 accessor; (d) shadow +
    fault injection; (e) results. Tests at small context first (-c 32768, 4 seats) under the validator, then the adversarial suite at
    depth, then VRAM assertion, then the ON/OFF windows.
+
+## Constraints (fix v, 2026-09-09)
+- ONE plan slot: qsa_plan_cur serves one compress-ratio group; a model with two ratios trips GGML_ASSERT(!pl.committed). Uniform ratio asserted at init.
+- ONE decode thread per process: the plan/commit pair, the shadow registry and the timer globals are unsynchronised.
+- Graph reuse (fix ii): can_reuse recomputes the plan and reuses the graph when mode and padded new-row count match; set_input copies from that plan.

@@ -90,6 +90,10 @@ public:
                        bool blk_bias) const;
 
     // LAB step B (env LAB_QSA_CACHE=1): resident pooled/rotated indexer keys, one f32 row per block per seq per layer.
+    // CONSTRAINTS (documented, not enforced beyond the asserts): (1) one plan slot (qsa_plan_cur) = one compress-ratio group per
+    // model; a second ratio would trip GGML_ASSERT(!pl.committed) (abort, not corruption); the ctor asserts the ratio is uniform.
+    // (2) one decode thread per process: qsa_plan/set_input and the process-wide shadow registry + timer globals are unsynchronised.
+    // (3) the cache is per llama_memory object; main and draft contexts each own theirs.
     // See PLAN-stepB.md. The per-ubatch scan runs once at graph build time (qsa_plan) and set_input copies from the plan.
     struct qsa_plan_t {
         uint32_t ratio = 0, n_kv = 0, n_ns = 0, n_blocks = 0, n_tps = 0;
