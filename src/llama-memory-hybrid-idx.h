@@ -108,7 +108,8 @@ public:
     ggml_tensor * qsa_cache_tensor(int32_t il) const;        // [idx_dim, n_blocks_max + 1, n_seq_max] f32, or nullptr
     uint32_t qsa_n_blocks_max() const { return qsa_nbmax; }
     // build-time: run the scan, decide the new rows, return the plan (kept until set_input copies it)
-    const qsa_plan_t & qsa_plan(const llama_ubatch * ubatch, uint32_t ratio, bool blk_bias, uint32_t n_kv, uint32_t n_ns) const;
+    // written_cells: per stream, the cells this ubatch writes (the slot info's idxs); replaces per-cell position searches
+    const qsa_plan_t & qsa_plan(const llama_ubatch * ubatch, uint32_t ratio, bool blk_bias, uint32_t n_kv, uint32_t n_ns, const std::vector<std::vector<uint32_t>> * written_cells) const;
     // set-inputs time: copy the planned arrays, fill the incremental inputs (new_blk_idx I64 [n_new_max, ns], new_blk_cells I32
     // [r*n_new_max, ns], new_blk_pos I32 [4*n_new_max*ns]); all_idx I64 [n_blocks] is filled when the plan is full
     void set_input_qsa_planned(ggml_tensor * cell_blk, ggml_tensor * blk_cells, ggml_tensor * blk_pos, ggml_tensor * bias,

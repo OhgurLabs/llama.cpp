@@ -819,7 +819,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         ggml_set_input(qsa->bias);
 
         if (cache_on) {
-            const auto & pl = mem_hyb->qsa_plan(&ubatch, (uint32_t) r, blk_bias, (uint32_t) n_kv, (uint32_t) n_stream);
+            // cells this ubatch writes, per stream, from the indexer cache's current slot info
+            std::vector<std::vector<uint32_t>> written(n_stream);
+            {
+                const auto & si = mctx_idx->get_sinfo_cur();
+                for (int64_t st = 0; st < n_stream && st < (int64_t) si.idxs.size(); ++st) { written[st].assign(si.idxs[st].begin(), si.idxs[st].end()); }
+            }
+            const auto & pl = mem_hyb->qsa_plan(&ubatch, (uint32_t) r, blk_bias, (uint32_t) n_kv, (uint32_t) n_stream, &written);
             qsa->cache_on = true;
             if (pl.full) {
                 qsa->all_idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_blocks);

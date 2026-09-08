@@ -364,7 +364,7 @@ void llama_memory_hybrid_idx::set_input_qsa(
 }
 
 // LAB step B: build-time plan. Runs the scan into host vectors and decides which rows each stream must pool in this ubatch.
-const llama_memory_hybrid_idx::qsa_plan_t & llama_memory_hybrid_idx::qsa_plan(const llama_ubatch * ubatch, uint32_t ratio, bool blk_bias, uint32_t n_kv, uint32_t n_ns) const {
+const llama_memory_hybrid_idx::qsa_plan_t & llama_memory_hybrid_idx::qsa_plan(const llama_ubatch * ubatch, uint32_t ratio, bool blk_bias, uint32_t n_kv, uint32_t n_ns, const std::vector<std::vector<uint32_t>> * written_cells) const {
     llama_lab_qsa_scope lab_scope;
     GGML_ASSERT(qsa_cache_enabled);
     auto & pl = qsa_plan_cur;
@@ -391,10 +391,19 @@ const llama_memory_hybrid_idx::qsa_plan_t & llama_memory_hybrid_idx::qsa_plan(co
         const llama_seq_id seq = pl.stream_seq[s];
         const auto & cells = get_mem_idx()->get_cells(seq);
         auto & E = qsa_entries[seq]; auto & P = qsa_row_pos[seq];
+        // cells written by this ubatch: O(n_tokens) bitmap from the slot info (Opus review: the old per-cell binary
+        // searches were ~450k per ubatch at 4 x 113k); fall back to the position search only if no slot info was given
+        static thread_local std::vector<uint8_t> wr;
+        wr.assign(n_kv, 0);
         std::vector<llama_pos> upos;
-        for (int64_t i = 0; i < n_tokens; ++i) { if (ubatch->seq_id[i][0] == seq) { upos.push_back(ubatch->pos[i]); } }
-        std::sort(upos.begin(), upos.end());
-        auto written = [&](int32_t j) { return !cells.is_empty(j) && std::binary_search(upos.begin(), upos.end(), cells.pos_get(j)); };
+        if (written_cells && s < (int64_t) written_cells->size()) {
+            for (uint32_t j : (*written_cells)[s]) { if (j < (uint32_t) n_kv) { wr[j] = 1; } }
+        } else {
+            for (int64_t i = 0; i < n_tokens; ++i) { if (ubatch->seq_id[i][0] == seq) { upos.push_back(ubatch->pos[i]); } }
+            std::sort(upos.begin(), upos.end());
+            for (int64_t j = 0; j < n_kv; ++j) { if (!cells.is_empty(j) && std::binary_search(upos.begin(), upos.end(), cells.pos_get(j))) { wr[j] = 1; } }
+        }
+        auto written = [&](int32_t j) { return j >= 0 && j < (int32_t) n_kv && wr[j]; };
         for (int64_t b = 0; b < n_blocks; ++b) {
             const int32_t * cb = pl.blk_cells.data() + s*(r*n_blocks) + b*r;
             int32_t pos4[4];

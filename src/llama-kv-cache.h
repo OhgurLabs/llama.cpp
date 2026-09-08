@@ -391,6 +391,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_s0() const;   // LAB: first stream of the current slot info
+    const llama_kv_cache::slot_info & get_sinfo_cur() const { return sinfos[i_cur]; }   // LAB: the current slot info (cells written by this ubatch)
 
     ggml_type type_k() const;
     ggml_type type_v() const;
