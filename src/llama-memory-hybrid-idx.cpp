@@ -452,10 +452,21 @@ void llama_memory_hybrid_idx::set_input_qsa_planned(ggml_tensor * cell_blk, ggml
     GGML_ASSERT((int64_t) pl.blk_cells.size() == blk_cells->ne[0]*blk_cells->ne[1]);
     GGML_ASSERT((int64_t) pl.blk_pos.size()   == blk_pos->ne[0]);
     GGML_ASSERT((int64_t) pl.bias.size()      == ggml_nelements(bias));
-    memcpy(cell_blk->data,  pl.cell_blk.data(),  pl.cell_blk.size()*sizeof(int32_t));
-    memcpy(blk_cells->data, pl.blk_cells.data(), pl.blk_cells.size()*sizeof(int32_t));
-    memcpy(blk_pos->data,   pl.blk_pos.data(),   pl.blk_pos.size()*sizeof(int32_t));
-    memcpy(bias->data,      pl.bias.data(),      pl.bias.size()*sizeof(float));
+    {
+        static const bool trace = getenv("LAB_QSA_PLAN_TRACE") != nullptr;
+        if (trace) {
+            auto nm = [](ggml_tensor * t) { return t && t->buffer ? ggml_backend_buffer_name(t->buffer) : "(no buffer)"; };
+            LLAMA_LOG_WARN("LAB_QSA_SETIN cell_blk %p [%s] %lld  blk_cells %p [%s] %lld  blk_pos %p [%s] %lld  bias %p [%s] %lld  new_idx %p [%s]  new_cells %p [%s]  new_pos %p [%s]  all_idx %p [%s]\n",
+                cell_blk->data, nm(cell_blk), (long long) ggml_nelements(cell_blk), blk_cells->data, nm(blk_cells), (long long) ggml_nelements(blk_cells), blk_pos->data, nm(blk_pos), (long long) ggml_nelements(blk_pos),
+                bias->data, nm(bias), (long long) ggml_nelements(bias), new_blk_idx ? new_blk_idx->data : nullptr, nm(new_blk_idx), new_blk_cells ? new_blk_cells->data : nullptr, nm(new_blk_cells), new_blk_pos ? new_blk_pos->data : nullptr, nm(new_blk_pos), all_idx ? all_idx->data : nullptr, nm(all_idx));
+        }
+    }
+    // an input that no op consumes (blk_cells / blk_pos in the incremental graph without the shadow path) is never
+    // allocated by the scheduler and has no data pointer: skip it
+    if (cell_blk->data)  { memcpy(cell_blk->data,  pl.cell_blk.data(),  pl.cell_blk.size()*sizeof(int32_t)); }
+    if (blk_cells->data) { memcpy(blk_cells->data, pl.blk_cells.data(), pl.blk_cells.size()*sizeof(int32_t)); }
+    if (blk_pos->data)   { memcpy(blk_pos->data,   pl.blk_pos.data(),   pl.blk_pos.size()*sizeof(int32_t)); }
+    if (bias->data)      { memcpy(bias->data,      pl.bias.data(),      pl.bias.size()*sizeof(float)); }
     const int64_t r = ratio, n_ns = pl.n_ns, n_blocks = pl.n_blocks, nn = pl.n_new_max;
     if (pl.full) {
         GGML_ASSERT(all_idx && all_idx->ne[0] == n_blocks);
