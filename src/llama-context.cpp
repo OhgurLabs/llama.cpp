@@ -1354,6 +1354,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto * res = gf_res_prev.get();
     auto * gf  = res->get_gf();
+    llama_lab_qsa_shadow_list().clear();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -1414,6 +1415,50 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    // LAB step B shadow validator: compare the resident pooled rows with the full recompute, bit-exact (f32), every ubatch
+    {
+        auto & items = llama_lab_qsa_shadow_list();
+        if (!items.empty()) {
+            ggml_backend_sched_synchronize(sched.get());
+            static const char * fault = getenv("LAB_QSA_FAULT");   // "il:stream:block", injected once
+            static bool fault_done = false;
+            static uint64_t n_checked_rows = 0, n_ubatches = 0;
+            for (const auto & it : items) {
+                const int64_t d = it.full->ne[0];
+                std::vector<float> a((size_t) d*it.n_blocks*it.n_stream), b((size_t) d*it.n_blocks*it.n_stream);
+                ggml_backend_tensor_get(it.full, a.data(), 0, a.size()*sizeof(float));
+                for (int64_t st = 0; st < it.n_stream; st++) {
+                    ggml_backend_tensor_get(it.cache, b.data() + (size_t) st*d*it.n_blocks, (size_t) (it.s0 + st)*it.cache->nb[2], (size_t) d*it.n_blocks*sizeof(float));
+                }
+                if (fault && !fault_done) {
+                    int fil = -1, fs = 0, fb = 0;
+                    if (sscanf(fault, "%d:%d:%d", &fil, &fs, &fb) == 3 && fil == it.il && fs < it.n_stream && fb < it.n_blocks) {
+                        float v = b[(size_t) fs*d*it.n_blocks + (size_t) fb*d + 7];
+                        v = v == 0.0f ? 1.0f : -v;
+                        ggml_backend_tensor_set(it.cache, &v, (size_t) (it.s0 + fs)*it.cache->nb[2] + (size_t) fb*it.cache->nb[1] + 7*sizeof(float), sizeof(float));
+                        b[(size_t) fs*d*it.n_blocks + (size_t) fb*d + 7] = v;
+                        fault_done = true;
+                        LLAMA_LOG_WARN("LAB_QSA_FAULT injected at layer %d stream %d block %d element 7\n", fil, fs, fb);
+                    }
+                }
+                if (memcmp(a.data(), b.data(), a.size()*sizeof(float)) != 0) {
+                    for (size_t i = 0; i < a.size(); i++) {
+                        if (memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+                            const int64_t st = (int64_t) (i / ((size_t) d*it.n_blocks)); const int64_t blk = (int64_t) ((i / (size_t) d) % it.n_blocks); const int64_t el = (int64_t) (i % d);
+                            LLAMA_LOG_ERROR("LAB_QSA_SHADOW MISMATCH layer %d stream %lld (seq %lld) block %lld element %lld: full %.9g cache %.9g (ubatch n_tokens %u, n_blocks %lld)\n",
+                                it.il, (long long) st, (long long) (it.s0 + st), (long long) blk, (long long) el, a[i], b[i], ubatch.n_tokens, (long long) it.n_blocks);
+                            GGML_ABORT("LAB_QSA_SHADOW mismatch");
+                        }
+                    }
+                }
+                n_checked_rows += (uint64_t) it.n_blocks*it.n_stream;
+            }
+            n_ubatches++;
+            if (n_ubatches % 50 == 0) { LLAMA_LOG_WARN("LAB_QSA_SHADOW ok: %llu ubatches, %llu rows compared bit-exact\n", (unsigned long long) n_ubatches, (unsigned long long) n_checked_rows); }
+            items.clear();
+        }
     }
 
     ret = GGML_STATUS_SUCCESS;
