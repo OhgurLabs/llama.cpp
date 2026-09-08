@@ -1426,6 +1426,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             static bool fault_done = false;
             static uint64_t n_checked_rows = 0, n_ubatches = 0;
             for (const auto & it : items) {
+                if (!it.full) {   // self-test item: top-k sets only
+                    const int64_t w = it.topk->ne[0], nt = it.topk->ne[1], ns = it.topk->ne[3];
+                    std::vector<int32_t> ka((size_t) w*nt*ns), kb((size_t) w*nt*ns);
+                    ggml_backend_tensor_get(it.topk, ka.data(), 0, ka.size()*sizeof(int32_t));
+                    ggml_backend_tensor_get(it.topk_full, kb.data(), 0, kb.size()*sizeof(int32_t));
+                    static uint64_t s_sets = 0, s_setdiff = 0, s_orddiff = 0;
+                    for (int64_t i = 0; i < nt*ns; i++) {
+                        std::vector<int32_t> a(ka.begin() + i*w, ka.begin() + (i+1)*w), b(kb.begin() + i*w, kb.begin() + (i+1)*w);
+                        s_sets++; if (a != b) s_orddiff++;
+                        std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+                        if (a != b) { s_setdiff++; size_t d = 0; for (size_t k = 0; k < a.size(); k++) { if (a[k] != b[k]) d++; }
+                            LLAMA_LOG_WARN("LAB_QSA_SELFTEST_DIFF layer %d token %lld: %zu of %lld cells differ (same operand, other address)\n", it.il, (long long) i, d, (long long) w); }
+                    }
+                    if (s_sets % 4096 < (uint64_t) (nt*ns)) { LLAMA_LOG_WARN("LAB_QSA_SELFTEST sets %llu set diffs %llu order-only diffs %llu\n", (unsigned long long) s_sets, (unsigned long long) s_setdiff, (unsigned long long) s_orddiff); }
+                    continue;
+                }
                 const int64_t d = it.full->ne[0];
                 std::vector<float> a((size_t) d*it.n_blocks*it.n_stream), b((size_t) d*it.n_blocks*it.n_stream);
                 ggml_backend_tensor_get(it.full, a.data(), 0, a.size()*sizeof(float));
@@ -1476,7 +1492,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 }
             }
             n_ubatches++;
-            if (n_ubatches % 50 == 0) { LLAMA_LOG_WARN("LAB_QSA_SHADOW ok: %llu ubatches, %llu rows compared bit-exact\n", (unsigned long long) n_ubatches, (unsigned long long) n_checked_rows); }
+            if (n_ubatches % 50 == 0 && n_checked_rows > 0) { LLAMA_LOG_WARN("LAB_QSA_SHADOW ok: %llu ubatches, %llu rows compared bit-exact\n", (unsigned long long) n_ubatches, (unsigned long long) n_checked_rows); }
             items.clear();
         }
     }

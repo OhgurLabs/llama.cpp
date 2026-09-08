@@ -990,6 +990,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     ggml_tensor * top_k = select(pooled);
     cb(top_k, "indexer_top_k", il);
+    static const bool selftest = getenv("LAB_QSA_SELFTEST") != nullptr;
+    if (!cache_on && selftest) {
+        // reference path self-test: the same selection on a byte-identical COPY of pooled at another address
+        ggml_tensor * top_k_b = select(ggml_cont(ctx0, pooled));
+        ggml_set_output(top_k); ggml_set_output(top_k_b);
+        ggml_build_forward_expand(gf, top_k_b);
+        llama_lab_qsa_shadow_list().push_back({ il, nullptr, nullptr, (int64_t) n_blocks, (int64_t) n_stream, 0, top_k, top_k_b });
+    }
     if (cache_on && shadow_on && !llama_lab_qsa_shadow_list().empty() && llama_lab_qsa_shadow_list().back().il == il) {
         // shadow: the same selection on the full-path keys; the validator compares the sorted index sets
         ggml_tensor * top_k_full = select(llama_lab_qsa_shadow_list().back().full);
