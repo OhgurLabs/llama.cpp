@@ -77,6 +77,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         }
         GGML_ASSERT(r_common > 0);
         qsa_nbmax = (kv_size + r_common - 1) / r_common;
+        qsa_ratio = r_common;
         qsa_cache_l.assign(hp.n_layer(), nullptr);
         std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
         for (uint32_t il = 0; il < hp.n_layer(); il++) {
@@ -111,7 +112,7 @@ void llama_memory_hybrid_idx::qsa_cache_invalidate(llama_seq_id seq_id, llama_po
     if (!qsa_cache_enabled) { return; }
     static const bool trace = getenv("LAB_QSA_PLAN_TRACE") != nullptr;
     if (trace) { LLAMA_LOG_WARN("LAB_QSA_INVALIDATE seq=%d p0=%d p1=%d\n", (int) seq_id, (int) p0, (int) p1); }
-    const int32_t r = 4; // erase granularity uses the stored block first position; ratio is uniform (asserted at init)
+    const int32_t r = (int32_t) qsa_ratio; // erase granularity uses the stored block first position; the ratio is uniform (asserted at init)
     for (size_t s = 0; s < qsa_entries.size(); s++) {
         if (seq_id >= 0 && (llama_seq_id) s != seq_id) { continue; }
         auto & E = qsa_entries[s]; auto & P = qsa_row_pos[s];

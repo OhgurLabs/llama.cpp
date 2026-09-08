@@ -124,6 +124,7 @@ private:
 
     bool     qsa_cache_enabled = false;
     uint32_t qsa_nbmax = 0;
+    uint32_t qsa_ratio = 0;                                                  // the uniform compress ratio, from the GGUF at init
     std::vector<ggml_tensor *> qsa_cache_l;                                  // per layer, nullptr where no indexer
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> qsa_ctxs_bufs;
     struct qsa_entry { int32_t cells[64]; int32_t pos[4]; bool valid; };     // r <= 64 asserted by the scan
