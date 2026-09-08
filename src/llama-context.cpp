@@ -1454,6 +1454,26 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     }
                 }
                 n_checked_rows += (uint64_t) it.n_blocks*it.n_stream;
+                if (it.topk && it.topk_full) {
+                    // compare the selected cell sets per (token, stream): sorted index vectors must be identical
+                    const int64_t w = it.topk->ne[0], nt = it.topk->ne[1], ns = it.topk->ne[3];
+                    std::vector<int32_t> ka((size_t) w*nt*ns), kb((size_t) w*nt*ns);
+                    ggml_backend_tensor_get(it.topk, ka.data(), 0, ka.size()*sizeof(int32_t));
+                    ggml_backend_tensor_get(it.topk_full, kb.data(), 0, kb.size()*sizeof(int32_t));
+                    static uint64_t n_sets = 0, n_set_diff = 0, n_order_diff = 0;
+                    for (int64_t i = 0; i < nt*ns; i++) {
+                        std::vector<int32_t> a(ka.begin() + i*w, ka.begin() + (i+1)*w), b(kb.begin() + i*w, kb.begin() + (i+1)*w);
+                        n_sets++;
+                        if (a != b) { n_order_diff++; }
+                        std::sort(a.begin(), a.end()); std::sort(b.begin(), b.end());
+                        if (a != b) {
+                            n_set_diff++;
+                            size_t d = 0; for (size_t k = 0; k < a.size(); k++) { if (a[k] != b[k]) d++; }
+                            LLAMA_LOG_WARN("LAB_QSA_TOPK_DIFF layer %d token %lld: %zu of %lld selected cells differ between cache path and full path (order diffs so far %llu of %llu sets)\n", it.il, (long long) i, d, (long long) w, (unsigned long long) n_order_diff, (unsigned long long) n_sets);
+                        }
+                    }
+                    if (n_ubatches % 50 == 49) { LLAMA_LOG_WARN("LAB_QSA_TOPK sets compared %llu, set diffs %llu, order-only diffs %llu\n", (unsigned long long) n_sets, (unsigned long long) n_set_diff, (unsigned long long) n_order_diff); }
+                }
             }
             n_ubatches++;
             if (n_ubatches % 50 == 0) { LLAMA_LOG_WARN("LAB_QSA_SHADOW ok: %llu ubatches, %llu rows compared bit-exact\n", (unsigned long long) n_ubatches, (unsigned long long) n_checked_rows); }

@@ -210,5 +210,5 @@ private:
 void llama_lab_qsa_times(int64_t * ns, int64_t * calls);
 
 // LAB step B shadow validator registry: filled by the graph builder, consumed by llama_context after compute
-struct llama_lab_qsa_shadow_item { int il; ggml_tensor * full; ggml_tensor * cache; int64_t n_blocks; int64_t n_stream; int64_t s0; };
+struct llama_lab_qsa_shadow_item { int il; ggml_tensor * full; ggml_tensor * cache; int64_t n_blocks; int64_t n_stream; int64_t s0; ggml_tensor * topk = nullptr; ggml_tensor * topk_full = nullptr; };
 std::vector<llama_lab_qsa_shadow_item> & llama_lab_qsa_shadow_list();
