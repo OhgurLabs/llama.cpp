@@ -2766,7 +2766,22 @@ private:
     };
 #endif
 
+    // LAB server timers (env LAB_SRV_TIMER, print every LAB_SRV_TIMER_EVERY update_slots calls; cumulative us)
+    struct lab_srv_t {
+        bool on = getenv("LAB_SRV_TIMER") != nullptr;
+        int64_t every = [] { const char * e = getenv("LAB_SRV_TIMER_EVERY"); return e ? atoll(e) : 50; }();
+        int64_t n_calls = 0, t_total = 0, t_between = 0, t_last_end = 0;
+        int64_t t_draft = 0, n_draft = 0, t_ckpt = 0, t_batch = 0, t_decode = 0, n_decode = 0, t_sync = 0, t_clone = 0, t_sample = 0, n_sample = 0, t_post = 0, n_post_tok = 0, t_nonspec = 0, n_nonspec = 0;
+        void print(const char * when) const {
+            if (!on) return;
+            SRV_WRN("LAB_SRV_TIMER[%s] calls=%lld cumulative ms: update_slots %.1f between_calls %.1f | draft %.1f (%lld) ckpt %.1f batch %.1f llama_decode_tgt %.1f (%lld) synchronize %.1f sampler_clone %.1f verify_sample_accept %.1f (%lld) post_accept_tokens %.1f (%lld tokens) nonspec_sample %.1f (%lld)\n",
+                when, (long long) n_calls, t_total/1e3, t_between/1e3, t_draft/1e3, (long long) n_draft, t_ckpt/1e3, t_batch/1e3, t_decode/1e3, (long long) n_decode, t_sync/1e3, t_clone/1e3, t_sample/1e3, (long long) n_sample, t_post/1e3, (long long) n_post_tok, t_nonspec/1e3, (long long) n_nonspec);
+        }
+    } lab;
+
     void update_slots() {
+        const int64_t lab_t0 = lab.on ? ggml_time_us() : 0;
+        struct lab_scope_t { lab_srv_t & l; int64_t t0; ~lab_scope_t() { if (!l.on) return; const int64_t t = ggml_time_us(); l.t_total += t - t0; if (l.t_last_end) l.t_between += t0 - l.t_last_end; l.t_last_end = t; l.n_calls++; if (l.every > 0 && l.n_calls % l.every == 0) l.print("periodic"); } } lab_scope{lab, lab_t0};
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -3018,10 +3033,13 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const int64_t lab_t = lab.on ? ggml_time_us() : 0;
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            if (lab.on) { lab.t_draft += ggml_time_us() - lab_t; lab.n_draft += (int64_t) drafting.size(); }
         }
+        const int64_t lab_t_ckpt0 = lab.on ? ggml_time_us() : 0;
 
         // make checkpoints if needed
         iterate(drafting, [&](server_slot & slot) {
@@ -3071,10 +3089,13 @@ private:
             }
         });
 
+        if (lab.on) { lab.t_ckpt += ggml_time_us() - lab_t_ckpt0; }
         // update the batch with the sampled/drafted tokens
+        const int64_t lab_t_batch0 = lab.on ? ggml_time_us() : 0;
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
         });
+        if (lab.on) { lab.t_batch += ggml_time_us() - lab_t_batch0; }
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
@@ -3701,10 +3722,13 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            const int64_t lab_t = lab.on ? ggml_time_us() : 0;
             ret = llama_decode(ctx_tgt, batch_view);
+            const int64_t lab_t1 = lab.on ? ggml_time_us() : 0;
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
+            if (lab.on) { lab.t_decode += lab_t1 - lab_t; lab.n_decode++; lab.t_sync += ggml_time_us() - lab_t1; }
         });
 
         if (ret != 0) {
@@ -3875,7 +3899,9 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
+                const int64_t lab_tn = lab.on ? ggml_time_us() : 0;
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                if (lab.on) { lab.t_nonspec += ggml_time_us() - lab_tn; lab.n_nonspec++; }
             }
 
             slot.i_batch = -1;
@@ -3930,7 +3956,10 @@ private:
 
             // verify and try to accept the draft
             {
+                const int64_t lab_tc = lab.on ? ggml_time_us() : 0;
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                const int64_t lab_ts = lab.on ? ggml_time_us() : 0;
+                if (lab.on) { lab.t_clone += lab_ts - lab_tc; }
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
@@ -3940,6 +3969,7 @@ private:
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 slot.spec_i_batch.clear();
+                if (lab.on) { lab.t_sample += ggml_time_us() - lab_ts; lab.n_sample++; }
 
                 GGML_ASSERT(accepted.size() >= 1);
 
@@ -4017,6 +4047,7 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
+            const int64_t lab_tp = lab.on ? ggml_time_us() : 0;
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
             for (size_t i = 0; i < ids.size(); ++i) {
@@ -4042,6 +4073,7 @@ private:
             slot.print_timings_tg();
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+            if (lab.on) { lab.t_post += ggml_time_us() - lab_tp; lab.n_post_tok += (int64_t) ids.size(); }
         });
     }
 
